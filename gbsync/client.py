@@ -19,6 +19,8 @@ from gbsync.yaml_loader import IncludeLoader
 
 logger = logging.getLogger(__name__)
 
+PAGE_SIZE = 100  # GrowthBook API maximum for `limit`
+
 
 class GrowthBookSyncClient:
     """Client for synchronizing GrowthBook metrics and fact tables"""
@@ -36,13 +38,31 @@ class GrowthBookSyncClient:
         self.desired_state: DesiredState | None = None
         self.changes: ChangePlan | None = None
 
+    def _get_all_pages(self, path: str, key: str) -> list[dict]:
+        """Fetch every item from a paginated GrowthBook list endpoint.
+
+        The API caps `limit` at 100 per request, so follow `nextOffset` until
+        `hasMore` is false.
+        """
+        items: list[dict] = []
+        offset = 0
+        while True:
+            resp = requests.get(
+                f"{self.api_url}{path}",
+                headers=self.headers,
+                params={"limit": PAGE_SIZE, "offset": offset},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            items.extend(body.get(key, []))
+            next_offset = body.get("nextOffset")
+            if not body.get("hasMore") or next_offset is None:
+                return items
+            offset = next_offset
+
     def _get_fact_metrics(self) -> dict[str, ResourceState]:
         """Get existing fact metrics with full data."""
-        metrics_resp = requests.get(
-            f"{self.api_url}/api/v1/fact-metrics?limit=100", headers=self.headers
-        )
-        metrics_resp.raise_for_status()
-        metrics_list = metrics_resp.json().get("factMetrics", [])
+        metrics_list = self._get_all_pages("/api/v1/fact-metrics", "factMetrics")
 
         resources = {}
         for metric in metrics_list:
@@ -53,11 +73,7 @@ class GrowthBookSyncClient:
 
     def _get_fact_tables(self) -> dict[str, ResourceState]:
         """Get existing fact tables with full data."""
-        tables_resp = requests.get(
-            f"{self.api_url}/api/v1/fact-tables?limit=100", headers=self.headers
-        )
-        tables_resp.raise_for_status()
-        tables_list = tables_resp.json().get("factTables", [])
+        tables_list = self._get_all_pages("/api/v1/fact-tables", "factTables")
 
         resources = {}
         for table in tables_list:
@@ -68,11 +84,7 @@ class GrowthBookSyncClient:
 
     def _get_projects(self) -> dict[str, ResourceState]:
         """Get existing projects with full data."""
-        projects_resp = requests.get(
-            f"{self.api_url}/api/v1/projects", headers=self.headers
-        )
-        projects_resp.raise_for_status()
-        projects_list = projects_resp.json().get("projects", [])
+        projects_list = self._get_all_pages("/api/v1/projects", "projects")
 
         resources = {}
         for project in projects_list:
@@ -114,12 +126,9 @@ class GrowthBookSyncClient:
             table_id = table_state.id
 
             try:
-                filters_resp = requests.get(
-                    f"{self.api_url}/api/v1/fact-tables/{table_id}/filters?limit=100",
-                    headers=self.headers,
+                filters_list = self._get_all_pages(
+                    f"/api/v1/fact-tables/{table_id}/filters", "factTableFilters"
                 )
-                filters_resp.raise_for_status()
-                filters_list = filters_resp.json().get("factTableFilters", [])
 
                 for filter_obj in filters_list:
                     name = filter_obj.get("name", filter_obj["id"])
