@@ -352,8 +352,8 @@ class GrowthBookSyncClient:
         metrics_to_update = set()
         for name in metrics_in_both:
             current_data = self.state.metrics[name].data
-            desired_data = self.desired_state.metrics[name].model_dump(
-                exclude_none=True
+            desired_data = self._normalize_metric(
+                self.desired_state.metrics[name].model_dump(exclude_none=True)
             )
             if self._has_changes(current_data, desired_data):
                 metrics_to_update.add(name)
@@ -402,15 +402,17 @@ class GrowthBookSyncClient:
                 return current
 
             filtered = {}
-            for key in desired.keys():
-                if key in current:
+            for key in desired:
+                if key not in current:
+                    # Key in desired but not in current (missing field)
+                    filtered[key] = None
+                elif key == "columns":
+                    filtered[key] = self._filter_columns(current[key], desired[key])
+                else:
                     # Recursively filter nested values
                     filtered[key] = self._filter_by_structure(
                         current[key], desired[key]
                     )
-                else:
-                    # Key in desired but not in current (missing field)
-                    filtered[key] = None
             return filtered
 
         # If desired is a list, return current list as-is
@@ -421,6 +423,47 @@ class GrowthBookSyncClient:
         # For primitives, return current value
         else:
             return current
+
+    def _filter_columns(self, current, desired):
+        """Filter a fact table's `columns` list down to the columns in desired.
+
+        GrowthBook merges columns auto-detected from the SQL into the stored
+        list, so the remote list is a superset of the user's overrides. Match
+        by column name and ignore the extras; any other shape falls back to a
+        whole-list comparison.
+        """
+        if not (
+            isinstance(current, list)
+            and isinstance(desired, list)
+            and all(isinstance(c, dict) and "column" in c for c in current + desired)
+        ):
+            return current
+        by_name = {c["column"]: c for c in current}
+        return [
+            self._filter_by_structure(by_name[d["column"]], d)
+            if d["column"] in by_name
+            else None
+            for d in desired
+        ]
+
+    @staticmethod
+    def _normalize_metric(desired: dict) -> dict:
+        """Apply the numerator column GrowthBook forces for some metric types.
+
+        The API rewrites a proportion metric's numerator column to
+        `$$distinctUsers` and a dailyParticipation metric's to `$$distinctDates`
+        regardless of what was sent, so compare against that value.
+        """
+        forced = {
+            "proportion": "$$distinctUsers",
+            "dailyParticipation": "$$distinctDates",
+        }.get(desired.get("metricType"))
+        if forced and "column" in desired.get("numerator", {}):
+            desired = {
+                **desired,
+                "numerator": {**desired["numerator"], "column": forced},
+            }
+        return desired
 
     def _has_changes(self, current: dict, desired: dict) -> bool:
         """Compare two resource objects to detect changes.
